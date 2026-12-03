@@ -322,3 +322,156 @@ schedule: A Cron expression defining how often the cleanup job runs. Default: "0
 retainTime: The duration time in seconds since a DevWorkspace was last started before it is considered stale and eligible for cleanup. Default: 2592000 seconds (30 days).
 
 dryRun: Set to true to run the cleanup job in dry-run mode. In this mode, the job logs which DevWorkspaces would be removed but does not actually delete them. Set to false to perform the actual deletion. Default: false.
+
+# Register an AI Coding Assistant
+
+1) Build and push a custom AI tool injector image using a Containerfile: https://github.com/che-incubator/che-ai-tool-images
+
+My example that always builds the latest version of Claude Code
+
+```
+FROM alpine:3.21 AS builder
+
+ARG TARGETARCH
+
+RUN apk add --no-cache curl jq
+
+RUN set -e && \
+    case "${TARGETARCH}" in \
+      amd64) PLATFORM="linux-x64" ;; \
+      arm64) PLATFORM="linux-arm64" ;; \
+      *) echo "Unsupported architecture: ${TARGETARCH}" && exit 1 ;; \
+    esac && \
+    CLAUDE_CODE_VERSION="$(curl -fsSL https://registry.npmjs.org/@anthropic-ai/claude-code | jq -r '.["dist-tags"].latest')" && \
+    echo "Installing Claude Code ${CLAUDE_CODE_VERSION} for ${PLATFORM}" && \
+    curl -fsSL -o /usr/local/bin/claude \
+      "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/${CLAUDE_CODE_VERSION}/${PLATFORM}/claude" && \
+    chmod +x /usr/local/bin/claude
+
+# Stage 2: Minimal runtime image
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9
+
+COPY --from=builder /usr/local/bin/claude /usr/local/bin/claude-bin
+
+# Wrapper script that redirects HOME and config dirs to a writable location
+# for OpenShift arbitrary UIDs where $HOME is not writable.
+RUN printf '#!/bin/sh\n\
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"\n\
+CLAUDE_TMP_HOME="/tmp/claude-home"\n\
+if [ ! -w "$HOME" ]; then\n\
+  export HOME="$CLAUDE_TMP_HOME"\n\
+fi\n\
+mkdir -p "$HOME/.claude"\n\
+exec "$SCRIPT_DIR/claude-bin" "$@"\n' > /usr/local/bin/claude && \
+    chmod +x /usr/local/bin/claude
+
+LABEL org.opencontainers.image.description="Claude Code CLI tool for DevWorkspace injection"
+```
+
+Then build the image
+```
+podman build --tag YOURIMAGENAMEANDTAG -f Containerfile
+```
+For example
+```
+podman build --tag quay.io/rhn_ssp_adworjan/claudedevspaces:1.0 -f Containerfile
+```
+
+2) Create a registry.json file that defines providers, tools, and optional defaults:
+
+```
+ConfigMap
+apiVersion: v1
+metadata:
+  name: ai-tool-registry
+  namespace: <namespace_that_contains_Dev_Spaces>
+  labels:
+    app.kubernetes.io/component: ai-tool-registry
+    app.kubernetes.io/part-of: che.eclipse.org
+data:
+  registry.json: |
+    {
+      "providers": [
+        {
+          "id": "anthropic/claude",
+          "name": "Claude",
+          "publisher": "Anthropic"
+        }
+      ],
+      "tools": [
+        {
+          "providerId": "anthropic/claude",
+          "tag": "latest",
+          "name": "Claude Code",
+          "url": "https://claude.ai/code",
+          "binary": "claude",
+          "pattern": "init",
+          "injectorImage": "quay.io/rhn_ssp_adworjan/claudedevspaces:1.0",   # Note, this needs to match where you pushed the previous image
+          "envVarName": "ANTHROPIC_API_KEY"
+        }
+      ],
+      "defaultAiProviders": ["anthropic/claude"].  # Note, this is optional if you don't want to default use AI
+    }
+
+```
+3) Open Dev Spaces and verify you see a section called "AI Provider Selector"
+
+4) Click your username in the top right and select "User Preferences". Select "AI Providers Keys" along the top section and then click "Add AI Provider Key"
+
+5) In the "AI Provider" section, select the one you just created, then enter in the API Key, and click "Add"
+
+6) Now in the Create Workspace screen, in the AI Provider Selector section, click "Choose an AI Provider" and you can either verify your AI tool is selected (if you put it as the default), or select it now. Then start a workspace as normal
+
+7) Verify the tool has been injected once the workspace has started by running something similar to
+```
+claude --version
+```
+
+# Changes for the AI Coding Assistant if you use Google Auth instead of an API Key with Claude Code
+
+1) Find where your application_default_credentials.json is
+
+2) Create the secret in OpenShift, then label and annotate it so the DevWorkspace controller mounts it automatically
+
+```
+oc create secret generic gcp-vertex-adc -n <user_namespace> --from-file=application_defaults_credentials.json=/your/path/.config/gcloud/application_default_credentials.json
+
+oc label secret gcp-vertex-adc -n <user_namespace> \
+  controller.devfile.io/mount-to-devworkspace=true \
+  controller.devfile.io/watch-secret=true
+
+oc annotate secret gcp-vertex-adc -n <user_namespace> \
+  controller.devfile.io/mount-as=subpath \
+  controller.devfile.io/mount-path=/etc/gcp \
+  controller.devfile.io/mount-to-devworkspace-include=ansible-config-development
+```
+
+## Note: The mount-to-devworkspace-include annotation scopes the mount to the devfile component named ansible-config-development. Update this value to match the name of the workspace you want the secret mounted into or remove to mount into all workspaces for this user
+
+3) Modify any devfiles to leverage create the environment variables to use Google Vertex and the secret you mounted
+
+```
+schemaVersion: 2.3.0
+metadata:
+  name: ansible-config-development
+components:
+  - container:
+      args: ['tail', '-f', '/dev/null']
+      image: 'ghcr.io/ansible/ansible-devspaces:latest' # change for your devspaces image
+      memoryRequest: 256M
+      memoryLimit: 6Gi
+      cpuRequest: 250m
+      cpuLimit: 2000m
+      env:
+        - name: CLAUDE_CODE_USE_VERTEX
+          value: "1"
+        - name: ANTHROPIC_VERTEX_PROJECT_ID
+          value: "YOURPROJECTID"
+        - name: CLOUD_ML_REGION
+          value: "YOURREGION"
+        - name: GOOGLE_APPLICATION_CREDENTIALS
+          value: "/etc/gcp/application_defaults_credentials.json"
+    name: ansible
+```
+
+4) Run claude inside a workspace and verify you can successfully run queries
