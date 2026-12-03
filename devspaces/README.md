@@ -475,3 +475,11 @@ components:
 ```
 
 4) Run claude inside a workspace and verify you can successfully run queries
+
+# Disable an AI Coding Assistant
+
+1) Find the config map named "ai-tool-registry" in the <namespace_that_contains_Dev_Spaces>
+
+2) Delete that config map
+
+3) Open the OpenShift Dev Spaces dashboard and verify the "AI Provider" is no longer visible
